@@ -31,26 +31,6 @@ jobs:
             cuda_pkg: "12-8"
             cuda_major: "12"
             l2_hints: "false"
-          - runner: windows-2022
-            os_label: windows-x86_64
-            cuda_tag: cu134
-            cuda_ver: "13.4"
-            cuda_major: "13"
-            cuda_env_suffix: "V13_4"
-            win_installer_url: "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
-            win_installer_args: "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4"
-            win_dll_subdir: 'bin\x64'
-            l2_hints: "true"
-          - runner: windows-2022
-            os_label: windows-x86_64
-            cuda_tag: cu128
-            cuda_ver: "12.8"
-            cuda_major: "12"
-            cuda_env_suffix: "V12_8"
-            win_installer_url: "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
-            win_installer_args: "-s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8"
-            win_dll_subdir: "bin"
-            l2_hints: "false"
 
     steps:
       - name: Checkout
@@ -182,6 +162,17 @@ jobs:
           test -f ./stage/THIRD_PARTY_NOTICES.txt
           mkdir -p dist
           tar -czf "dist/seppia-linux-x86_64-${{ matrix.cuda_tag }}.tar.gz" -C stage bin lib LICENSE THIRD_PARTY_NOTICES.txt
+
+      - name: Dump CLI surface (${{ matrix.cuda_tag }})
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -u LD_LIBRARY_PATH ./stage/bin/seppia --version > "dist/version-${{ matrix.cuda_tag }}.txt" 2>&1 || true
+          env -u LD_LIBRARY_PATH ./stage/bin/seppia serve --help > "dist/help-serve-${{ matrix.cuda_tag }}.txt" 2>&1 || true
+          env -u LD_LIBRARY_PATH ./stage/bin/seppia doctor --json > "dist/doctor-${{ matrix.cuda_tag }}.json" 2>&1 || true
+          grep -o -- '--moe-host-mb[^ ]*' "dist/help-serve-${{ matrix.cuda_tag }}.txt" || echo "NO --moe-host-mb"
+          grep -o 'seal[0-9]*' "dist/help-serve-${{ matrix.cuda_tag }}.txt" | sort -u || true
 
       - name: Install and verify portable Windows artifacts (${{ matrix.cuda_tag }})
         if: runner.os == 'Windows'
