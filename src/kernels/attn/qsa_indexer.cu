@@ -50,6 +50,21 @@ static_assert(k_topk_hist_bins % k_fused_topk_nt == 0);
 static_assert(static_cast<std::size_t>(k_topk_multi_max_m) * sizeof(uint32_t) <=
               k_fused_done_bytes);
 
+// warp_emit_u64 counts every match, including ones past the store cap. A wrong
+// threshold then makes n_gt > k and the equal-fill writes past top_items[512],
+// which Blackwell reports as cudaErrorIllegalAddress and poisons the context.
+__device__ int qsa_topk_clamp_once = 0;
+
+__device__ __forceinline__ uint32_t qsa_clamp_topk_count(uint32_t n_gt, int k, int n_blocks,
+                                                        uint32_t thresh) {
+    const uint32_t cap = static_cast<uint32_t>(k);
+    if (n_gt <= cap) return n_gt;
+    if (atomicCAS(&qsa_topk_clamp_once, 0, 1) == 0) {
+        printf("qsa topk clamp n_gt=%u k=%d n_blocks=%d thresh=%u\n", n_gt, k, n_blocks, thresh);
+    }
+    return cap;
+}
+
 __device__ __forceinline__ void qsa_append_one_block(
     const uint16_t* __restrict__ k_raw, const float* __restrict__ k_norm_weight, float norm_eps,
     int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio, int64_t p0, int64_t b,
@@ -863,7 +878,7 @@ __device__ __forceinline__ void radix_select_slice_512(
     }
     __syncthreads();
 
-    const uint32_t n_gt = meta[3];
+    const uint32_t n_gt = qsa_clamp_topk_count(meta[3], k, hi - lo, thresh);
     const uint32_t need_eq = static_cast<uint32_t>(k) - n_gt;
     uint32_t eq_done = 0u;
     for (int base = lo; base < hi && eq_done < need_eq; base += k_fused_topk_nt) {
@@ -893,6 +908,7 @@ template <bool k_global, bool k_narrow_bin>
 __device__ __forceinline__ void radix_select_u64_512(
     const uint64_t* items, uint32_t n_items, uint32_t tb, uint32_t n_gt, int k, uint32_t* hist,
     uint64_t* top_items, uint32_t* warp_buf, uint32_t* meta, int tid, int warp, int lane) {
+    if (n_gt > static_cast<uint32_t>(k)) n_gt = qsa_clamp_topk_count(n_gt, k, 0, 0u);
     if constexpr (k_narrow_bin) {
         const uint32_t need = static_cast<uint32_t>(k) - n_gt;
         if (n_items <= need) {
@@ -1075,7 +1091,10 @@ __device__ __forceinline__ void select_slice_unsorted_512(
     }
     __syncthreads();
 
-    radix_select_u64_512<false, true>(cand_eq, meta[4], tb, meta[3], k, hist, top_items, warp_buf,
+    const uint32_t n_eq = meta[4] < static_cast<uint32_t>(k_topk_smem_eq_cap)
+                              ? meta[4]
+                              : static_cast<uint32_t>(k_topk_smem_eq_cap);
+    radix_select_u64_512<false, true>(cand_eq, n_eq, tb, meta[3], k, hist, top_items, warp_buf,
                                       meta, tid, warp, lane);
 }
 
@@ -1203,7 +1222,10 @@ qsa_select_topk_fused_kernel(const float* __restrict__ scores, int compress_rati
                               top_items, cand_eq, k, lane);
         }
         __syncthreads();
-        radix_select_u64_512<false, true>(cand_eq, meta[4], tb, meta[3], k, hist, top_items,
+        const uint32_t n_eq = meta[4] < static_cast<uint32_t>(k_topk_smem_eq_cap)
+                                  ? meta[4]
+                                  : static_cast<uint32_t>(k_topk_smem_eq_cap);
+        radix_select_u64_512<false, true>(cand_eq, n_eq, tb, meta[3], k, hist, top_items,
                                           warp_buf, meta, tid, warp, lane);
     }
 
