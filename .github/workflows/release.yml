@@ -93,7 +93,7 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
+      - name: Configure CMake (sm_89 only for L20)
         shell: bash
         run: |
           set -euo pipefail
@@ -111,7 +111,7 @@ jobs:
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="89" \
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
