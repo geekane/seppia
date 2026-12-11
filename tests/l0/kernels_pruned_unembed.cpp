@@ -117,8 +117,6 @@ void run_synthetic_suite(const GpuContext& ctx) {
     DeviceArray<uint16_t> w_bf16(to_bf16(w_host));
     const auto idx_bytes = head::pruned::index_bytes(rows, k_hidden);
     DeviceArray<uint8_t> idx_buf(idx_bytes.total_bytes);
-    const head::pruned::Index idx =
-        head::pruned::bind_index(idx_buf.get(), idx_buf.bytes(), rows, k_hidden);
 
     const std::size_t ws_bytes = head::pruned::workspace_bytes(8, rows);
     DeviceArray<uint8_t> ws_buf(ws_bytes);
@@ -137,10 +135,17 @@ void run_synthetic_suite(const GpuContext& ctx) {
     DeviceArray<float> got_topk_vals(static_cast<std::size_t>(8) * head::pruned::k_max_top_k);
     DeviceArray<head::pruned::Stats> stats_dev(1);
 
+    const head::pruned::Index idx_b1 = head::pruned::bind_index(
+        idx_buf.get(), idx_buf.bytes(), rows, k_hidden, ctx.facts.sms, head::pruned::MmaMode::b1_xor);
+    const head::pruned::Index idx_s8 = head::pruned::bind_index(
+        idx_buf.get(), idx_buf.bytes(), rows, k_hidden, 128, head::pruned::MmaMode::s8);
+    const head::pruned::Index idx_s8_wide = head::pruned::bind_index(
+        idx_buf.get(), idx_buf.bytes(), rows, k_hidden, 188, head::pruned::MmaMode::s8);
+
     for (weights::DenseFormat fmt :
          {weights::DenseFormat::int8, weights::DenseFormat::fp8, weights::DenseFormat::bf16}) {
         WeightBundle wb = make_weights(w_bf16, rows, fmt, ctx.stream.get());
-        head::pruned::build(wb.desc, idx, ctx.stream.get());
+        head::pruned::build(wb.desc, idx_s8, ctx.stream.get());
         ctx.sync();
 
         for (int m : {1, 2, 3, 4, 5, 6, 7, 8}) {
@@ -164,35 +169,58 @@ void run_synthetic_suite(const GpuContext& ctx) {
             }
 
             DeviceArray<uint16_t> x_dev(to_bf16(x_host));
+            const head::pruned::Index& s8_cur = (m == 1 || m == 8) ? idx_s8_wide : idx_s8;
+            std::vector<const head::pruned::Index*> modes{&s8_cur};
+            if (ctx.facts.cc_major < 10) modes.push_back(&idx_b1);
+
             dense::head(x_dev.get(), m, wb.desc, ref_logits.get(), ctx.facts, ctx.paths,
                         ctx.stream.get());
             head::argmax(ref_logits.get(), m, rows, rows, ref_out.get(), hws, ctx.stream.get());
-            head::pruned::argmax(x_dev.get(), m, wb.desc, idx, got_out.get(), ws, ctx.stream.get(),
-                                 stats_dev.get());
             ctx.sync();
-
             const auto r_vec = ref_out.download();
-            const auto g_vec = got_out.download();
-            for (int i = 0; i < m; ++i) {
-                SEPPIA_TEST_EQ(g_vec[static_cast<std::size_t>(i)],
-                               r_vec[static_cast<std::size_t>(i)]);
+
+            for (const head::pruned::Index* cur : modes) {
+                head::pruned::argmax(x_dev.get(), m, wb.desc, *cur, got_out.get(), ws,
+                                     ctx.stream.get(), stats_dev.get());
+                ctx.sync();
+                const auto g_vec = got_out.download();
+                for (int i = 0; i < m; ++i) {
+                    SEPPIA_TEST_EQ(g_vec[static_cast<std::size_t>(i)],
+                                   r_vec[static_cast<std::size_t>(i)]);
+                }
             }
 
             dense::gemv(x_dev.get(), m, k_hidden, wb.desc, ref_logits.get(), ctx.facts, ctx.paths,
                         ctx.stream.get());
             ctx.sync();
             const auto logits_host = ref_logits.download();
-            for (int top_k : {1, 8, 16, 32}) {
-                head::pruned::topk(x_dev.get(), m, top_k, wb.desc, idx, got_topk_ids.get(),
-                                   got_topk_vals.get(), ws, ctx.stream.get(), stats_dev.get());
-                ctx.sync();
-                const auto tk_ids = got_topk_ids.download();
-                const auto tk_vals = got_topk_vals.download();
-                verify_topk_rows(m, rows, top_k, logits_host, tk_ids, tk_vals);
+            for (int top_k : {1, 8, 16, 32, 64}) {
+                std::vector<int32_t> first_ids;
+                std::vector<float> first_vals;
+                for (const head::pruned::Index* cur : modes) {
+                    head::pruned::topk(x_dev.get(), m, top_k, wb.desc, *cur, got_topk_ids.get(),
+                                       got_topk_vals.get(), ws, ctx.stream.get(), stats_dev.get());
+                    ctx.sync();
+                    const auto tk_ids = got_topk_ids.download();
+                    const auto tk_vals = got_topk_vals.download();
+                    verify_topk_rows(m, rows, top_k, logits_host, tk_ids, tk_vals);
+                    if (first_ids.empty()) {
+                        first_ids = tk_ids;
+                        first_vals = tk_vals;
+                    } else {
+                        for (int i = 0; i < m * top_k; ++i) {
+                            SEPPIA_TEST_EQ(first_ids[static_cast<std::size_t>(i)],
+                                           tk_ids[static_cast<std::size_t>(i)]);
+                            SEPPIA_TEST_CHECK(first_vals[static_cast<std::size_t>(i)] ==
+                                              tk_vals[static_cast<std::size_t>(i)]);
+                        }
+                    }
+                }
             }
         }
     }
-    std::printf("PASS synthetic exactness (argmax + topk k=1,8,16,32, int8/fp8/bf16, M=1..8, ties, zero-vec)\n");
+    std::printf(
+        "PASS synthetic exactness (b1 + s8-MMA argmax + topk k=1,8,16,32,64, int8/fp8/bf16, M=1..8, ties, zero-vec)\n");
 }
 
 void run_real_inkling_suite(const GpuContext& ctx) {
@@ -736,31 +764,37 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
         }
 
         if (m <= 8) {
-            head::pruned::argmax(x_dev.get(), m, w_s8, idx, got_out.get(), ws, ctx.stream.get(),
-                                 stats_dev.get(), 0.0f);
-            ctx.sync();
-            const auto g_vec = got_out.download();
-            for (int i = 0; i < m; ++i) {
-                SEPPIA_TEST_EQ(g_vec[static_cast<std::size_t>(i)],
-                               ref_argmax[static_cast<std::size_t>(i)]);
-            }
-            for (int ptk : {20, 64}) {
-                head::pruned::topk(x_dev.get(), m, ptk, w_s8, idx, got_topk_ids.get(),
-                                   got_topk_vals.get(), ws, ctx.stream.get(), stats_dev.get(),
-                                   false);
+            head::pruned::Index idx_s8 = idx;
+            idx_s8.mma_mode = head::pruned::MmaMode::s8;
+            const head::pruned::Index* const modes[2] = {&idx, &idx_s8};
+            for (const head::pruned::Index* cur : modes) {
+                head::pruned::argmax(x_dev.get(), m, w_s8, *cur, got_out.get(), ws,
+                                     ctx.stream.get(), stats_dev.get(), 0.0f);
                 ctx.sync();
-                const auto pids = got_topk_ids.download();
-                const auto pvals = got_topk_vals.download();
-                for (int row_i = 0; row_i < m; ++row_i) {
-                    SEPPIA_TEST_EQ(pids[static_cast<std::size_t>(row_i) * ptk],
-                                   ref_argmax[static_cast<std::size_t>(row_i)]);
-                    const float ref0 = ref_logits[static_cast<std::size_t>(row_i) * rows +
-                                                  ref_argmax[static_cast<std::size_t>(row_i)]];
-                    SEPPIA_TEST_CHECK(std::fabs(pvals[static_cast<std::size_t>(row_i) * ptk] - ref0) <=
-                                      1e-4f * std::max(1.0f, std::fabs(ref0)));
-                    for (int k = 1; k < ptk; ++k) {
-                        SEPPIA_TEST_CHECK(pvals[static_cast<std::size_t>(row_i) * ptk + k - 1] >=
-                                          pvals[static_cast<std::size_t>(row_i) * ptk + k]);
+                const auto g_vec = got_out.download();
+                for (int i = 0; i < m; ++i) {
+                    SEPPIA_TEST_EQ(g_vec[static_cast<std::size_t>(i)],
+                                   ref_argmax[static_cast<std::size_t>(i)]);
+                }
+                for (int ptk : {20, 64}) {
+                    head::pruned::topk(x_dev.get(), m, ptk, w_s8, *cur, got_topk_ids.get(),
+                                       got_topk_vals.get(), ws, ctx.stream.get(), stats_dev.get(),
+                                       false);
+                    ctx.sync();
+                    const auto pids = got_topk_ids.download();
+                    const auto pvals = got_topk_vals.download();
+                    for (int row_i = 0; row_i < m; ++row_i) {
+                        SEPPIA_TEST_EQ(pids[static_cast<std::size_t>(row_i) * ptk],
+                                       ref_argmax[static_cast<std::size_t>(row_i)]);
+                        const float ref0 = ref_logits[static_cast<std::size_t>(row_i) * rows +
+                                                      ref_argmax[static_cast<std::size_t>(row_i)]];
+                        SEPPIA_TEST_CHECK(
+                            std::fabs(pvals[static_cast<std::size_t>(row_i) * ptk] - ref0) <=
+                            1e-4f * std::max(1.0f, std::fabs(ref0)));
+                        for (int k = 1; k < ptk; ++k) {
+                            SEPPIA_TEST_CHECK(pvals[static_cast<std::size_t>(row_i) * ptk + k - 1] >=
+                                              pvals[static_cast<std::size_t>(row_i) * ptk + k]);
+                        }
                     }
                 }
             }
