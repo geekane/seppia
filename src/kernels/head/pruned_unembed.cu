@@ -150,21 +150,7 @@ __device__ __forceinline__ void mma_s8_plane_accum(int32_t (&acc)[4], const uint
 }
 
 __device__ __forceinline__ uint2 ld_u2_stream(const uint2* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint2 r;
-    if constexpr (l2::k_hinted<l2::Evict::first>) {
-        // Streaming L1-bypass + L2 evict_first keeps est_buf and metadata hot in L2 across stages.
-        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-                     : "=r"(r.x), "=r"(r.y) : "l"(ptr), "l"(pol));
-    } else {
-        asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
-                     : "=r"(r.x), "=r"(r.y) : "l"(ptr));
-    }
-    return r;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
+    return l2::ld_stream_u2<l2::Evict::first>(ptr, pol);
 }
 
 __device__ __forceinline__ uint32_t pack_f16x2_ru(float a, float b) {
@@ -2098,19 +2084,18 @@ __device__ __forceinline__ void insert_topk_unique_smem(float* sm_vals, int32_t*
     common::insert_topk_smem(sm_vals, sm_ids, top_k, v, id);
 }
 
-__device__ __forceinline__ void bitonic_merge64_desc(float* sv, int32_t* si, int w_loc, int lane,
-                                                     bool mirror_b) {
+__device__ __forceinline__ void bitonic_merge64_load(const float* sv, const int32_t* si, int w_loc,
+                                                     int lane, bool mirror_b, float& v,
+                                                     int32_t& id) {
     const int idx_b = mirror_b ? (63 - lane) : (lane + 32);
     const float va = sv[lane];
     const int32_t ida = si[lane];
     const float vb = sv[idx_b];
     const int32_t idb = si[idx_b];
     const bool a_better = common::topk_better(va, ida, vb, idb);
-    float v = (w_loc == 0) ? (a_better ? va : vb) : (a_better ? vb : va);
-    int32_t id = (w_loc == 0) ? (a_better ? ida : idb) : (a_better ? idb : ida);
+    v = (w_loc == 0) ? (a_better ? va : vb) : (a_better ? vb : va);
+    id = (w_loc == 0) ? (a_better ? ida : idb) : (a_better ? idb : ida);
     common::warp_bitonic_merge32_desc(v, id, lane);
-    sv[w_loc * 32 + lane] = v;
-    si[w_loc * 32 + lane] = id;
 }
 
 template <int H, PrunedFmt Fmt>
@@ -2214,10 +2199,18 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16,
     }
     __syncthreads();
 
+    float mv = 0.0f;
+    int32_t mid = 0;
     if (warp < 4) {
         const bool hi_half = (warp >= 2);
-        bitonic_merge64_desc(hi_half ? sm_vals2 : sm_vals, hi_half ? sm_ids2 : sm_ids, warp & 1,
-                             lane, true);
+        bitonic_merge64_load(hi_half ? sm_vals2 : sm_vals, hi_half ? sm_ids2 : sm_ids, warp & 1,
+                             lane, true, mv, mid);
+    }
+    __syncthreads();
+    if (warp < 4) {
+        const bool hi_half = (warp >= 2);
+        (hi_half ? sm_vals2 : sm_vals)[(warp & 1) * 32 + lane] = mv;
+        (hi_half ? sm_ids2 : sm_ids)[(warp & 1) * 32 + lane] = mid;
     }
     __syncthreads();
 
@@ -2233,7 +2226,12 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16,
             sm_ids[i] = a_better ? ida : idb;
         }
         __syncthreads();
-        if (warp < 2) bitonic_merge64_desc(sm_vals, sm_ids, warp, lane, false);
+        if (warp < 2) bitonic_merge64_load(sm_vals, sm_ids, warp, lane, false, mv, mid);
+        __syncthreads();
+        if (warp < 2) {
+            sm_vals[warp * 32 + lane] = mv;
+            sm_ids[warp * 32 + lane] = mid;
+        }
         __syncthreads();
     }
 
@@ -2466,9 +2464,9 @@ DeviceCaps current_device_caps() {
     return caps;
 }
 
-int resolve_pass1_ctas(const Index& idx) {
+int resolve_pass1_ctas(const Index& idx, bool use_s8) {
     if (idx.pass1_ctas > 0) return std::min(idx.pass1_ctas, k_max_ctas);
-    return default_pass1_ctas(current_device_caps().sms);
+    return default_pass1_ctas(current_device_caps().sms, use_s8 ? MmaMode::s8 : MmaMode::b1_xor);
 }
 
 bool resolve_use_s8(const Index& idx) {
@@ -2547,9 +2545,9 @@ void launch_pipeline(const __nv_bfloat16* x_bf16, int m, int top_k, float softca
                      int32_t* ids_out, float* vals_out, const ScratchView& sv, Stream stream,
                      Stats* stats_dev) {
     const int rows = idx.rows;
-    const int pass1_ctas = resolve_pass1_ctas(idx);
-    const int n_cands = pass1_ctas * std::min(8, k_max_ctas / std::max(1, pass1_ctas));
     const bool use_s8 = resolve_use_s8(idx);
+    const int pass1_ctas = resolve_pass1_ctas(idx, use_s8);
+    const int n_cands = pass1_ctas * std::min(8, k_max_ctas / std::max(1, pass1_ctas));
     const auto* w_data = static_cast<const uint8_t*>(w.data);
     const auto* w_scales = static_cast<const float*>(w.scales);
     const unsigned filter_grid =
