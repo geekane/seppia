@@ -220,19 +220,8 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
                                    static_cast<std::size_t>(m) * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, stream_.get()));
         cuda::sync_download(stream_.get());
-        for (int r = 0; r < m; ++r) {
-            const int32_t target_tok = host_res[r];
-            if (r < k_draft) {
-                if (target_tok == batch_tokens[static_cast<std::size_t>(r + 1)]) {
-                    out.accepted = r + 1;
-                } else {
-                    out.next_tok = target_tok;
-                    break;
-                }
-            } else {
-                out.next_tok = target_tok;
-            }
-        }
+        (void)match_wide_slice(std::span<const int32_t>(host_res, static_cast<std::size_t>(m)),
+                               batch_tokens, 0, out.accepted, out.next_tok);
     } else {
         bool mismatch = false;
         for (int off = 0; off < m && !mismatch; off += k_max_decode_m) {
@@ -273,21 +262,10 @@ Qwen4Runtime::WideVerifyOut Qwen4Runtime::verify_wide_round(
                                        cudaMemcpyDeviceToHost, stream_.get()));
             cuda::sync_download(stream_.get());
 
-            for (int j = 0; j < slice_m; ++j) {
-                const int r = off + j;
-                const int32_t target_tok = state_->host_draft_tokens_pinned[j];
-                if (r < k_draft) {
-                    if (target_tok == batch_tokens[static_cast<std::size_t>(r + 1)]) {
-                        out.accepted = r + 1;
-                    } else {
-                        out.next_tok = target_tok;
-                        mismatch = true;
-                        break;
-                    }
-                } else {
-                    out.next_tok = target_tok;
-                }
-            }
+            mismatch = match_wide_slice(
+                std::span<const int32_t>(state_->host_draft_tokens_pinned,
+                                         static_cast<std::size_t>(slice_m)),
+                batch_tokens, off, out.accepted, out.next_tok);
             if (!mismatch && constrain_active && off + slice_m < m) {
                 for (int j = 0; j < slice_m; ++j) {
                     constraint->accept(batch_tokens[static_cast<std::size_t>(off + j + 1)]);
@@ -498,10 +476,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         (state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16) &&
         !modifier.is_active() && (supports_fast_greedy || supports_fast_topk);
     const float tree_temp = (sampler.params.temperature <= 0.0f) ? 1.25f : 1.60f;
-    struct TreeModeGuard {
-        draft::Drafter& d;
-        ~TreeModeGuard() noexcept { d.set_tree_mode(false, 0.0f, 0.95f, 4); }
-    } tree_guard{drafter};
+    const TreeModeGuard tree_guard{drafter};
     bool tree_mode_enabled = false;
     auto sync_tree_mode = [&](bool want) noexcept {
         if (want == tree_mode_enabled) return;
@@ -551,29 +526,20 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool use_fast_topk = !constrain_round && supports_fast_topk;
         const bool round_tree_ok = !constrain_round && supports_tree_verify;
 
+        int wide_raw = 0;
         int wide_k = 0;
         if (can_wide_verify) {
-            const int wide_cap = std::min({draft::k_suffix_wide_max_tokens, wide_chunk_cap - 1,
-                                           rem_ctx - 1, rem_gen - 1});
-            if (wide_cap >= k_max_decode_m) {
-                wide_k = drafter.wide_draft_tokens(
-                    std::span<int32_t>(batch_tokens.data() + 1, static_cast<std::size_t>(wide_cap)),
-                    0.0f);
-                if (constrain_round && wide_k > 0) {
-                    wide_k = clip_constrained_draft(
-                        constraint, std::span<const int32_t>(batch_tokens.data() + 1,
-                                                             static_cast<std::size_t>(wide_k)));
-                }
-            }
+            const WideVerifyPolicy wide_policy{k_max_decode_m, 15, draft::k_suffix_wide_max_tokens,
+                                               true};
+            wide_k = wide_policy.plan(
+                drafter,
+                std::span<int32_t>(batch_tokens.data() + 1,
+                                   static_cast<std::size_t>(draft::k_suffix_wide_max_tokens)),
+                wide_chunk_cap, rem_ctx, rem_gen, sampler.params.temperature,
+                constrain_round ? constraint : nullptr, &wide_raw);
         }
 
-        const bool is_wide = wide_k >= 15;
-        if (is_wide) {
-            if (wide_k >= 127) wide_k = 127;
-            else if (wide_k >= 63) wide_k = 63;
-            else if (wide_k >= 31) wide_k = 31;
-            else wide_k = 15;
-        }
+        const bool is_wide = wide_k > 0;
         const bool is_tree = !is_wide && round_tree_ok && prop.tree_spec_dev != nullptr &&
                              rem_ctx >= k_max_decode_m;
         int k_draft = 0;
@@ -638,10 +604,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const int max_k =
                 std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
             const bool have_host_suffix =
-                !is_wide && wide_k >= k_max_decode_m && prop.tree_spec_dev == nullptr &&
+                !is_wide && wide_raw >= k_max_decode_m && prop.tree_spec_dev == nullptr &&
                 prop.tokens_dev != nullptr && max_k > 0;
             if (have_host_suffix) {
-                k_draft = std::min(max_k, wide_k);
+                k_draft = std::min(max_k, wide_raw);
                 std::memcpy(state_->host_draft_tokens_pinned, batch_tokens.data() + 1,
                             static_cast<std::size_t>(k_draft) * sizeof(int32_t));
             } else {
