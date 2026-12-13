@@ -11,6 +11,7 @@
 #include "core/perf.h"
 #include "models/common/registry.h"
 #include "models/qwen4/kernels.h"
+#include "kernels/dense/dense.h"
 #include "nn/moe.h"
 
 #include <cuda_runtime.h>
@@ -1083,7 +1084,8 @@ bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
         return false;
     }
     return w.format == weights::DenseFormat::q6_k || w.format == weights::DenseFormat::int8 ||
-           w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::bf16;
+           w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::bf16 ||
+           w.format == weights::DenseFormat::q8_0;
 }
 
 std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
@@ -1091,7 +1093,13 @@ std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
         return 0;
     }
     const weights::Dense& w = weights_->lm_head;
-    return kernels::head::pruned::reserve_bytes(std::min(w.rows, model_.vocab_size), w.cols);
+    const int rows = std::min(w.rows, model_.vocab_size);
+    std::size_t bytes = kernels::head::pruned::reserve_bytes(rows, w.cols);
+    if (w.format == weights::DenseFormat::q8_0) {
+        bytes += static_cast<std::size_t>(rows) * static_cast<std::size_t>(w.cols) *
+                 sizeof(uint16_t);
+    }
+    return bytes;
 }
 
 void Qwen4Runtime::init_pruned_unembed() {
@@ -1103,12 +1111,17 @@ void Qwen4Runtime::init_pruned_unembed() {
     const std::size_t idx_bytes = kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
     const std::size_t ws_bytes =
         kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
+    const bool need_bf16_copy = w.format == weights::DenseFormat::q8_0;
+    const std::size_t bf16_bytes =
+        need_bf16_copy
+            ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(w.cols) * sizeof(uint16_t)
+            : 0;
     constexpr std::size_t k_pruned_headroom_bytes = std::size_t{256} << 20;
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     if (idx_bytes == 0 || ws_bytes == 0 ||
-        free_bytes < idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
+        free_bytes < idx_bytes + ws_bytes + bf16_bytes + k_pruned_headroom_bytes) {
         perf::state().note("pruned_unembed_oom",
                            "qwen4: insufficient free VRAM for pruned unembed index");
         return;
@@ -1120,8 +1133,18 @@ void Qwen4Runtime::init_pruned_unembed() {
         kernels::head::pruned::default_mma_mode(cfg_.facts.cc_major));
     state_->pruned_unembed.ws =
         kernels::head::pruned::Workspace{state_->pruned_unembed.ws_buf.data(), ws_bytes};
-    state_->pruned_unembed.weights = w;
-    state_->pruned_unembed.weights.rows = rows;
+    if (need_bf16_copy) {
+        state_->pruned_unembed.weights_bf16 = cuda::DeviceBuffer(bf16_bytes);
+        weights::Dense src = w;
+        src.rows = rows;
+        kernels::dense::dequant_rows(src, state_->pruned_unembed.weights_bf16.data(), stream_);
+        state_->pruned_unembed.weights =
+            weights::Dense{state_->pruned_unembed.weights_bf16.data(), nullptr, nullptr, nullptr,
+                           rows, w.cols, 0, weights::DenseFormat::bf16};
+    } else {
+        state_->pruned_unembed.weights = w;
+        state_->pruned_unembed.weights.rows = rows;
+    }
     kernels::head::pruned::build(state_->pruned_unembed.weights, state_->pruned_unembed.index,
                                  stream_.get());
     state_->pruned_unembed.ready = true;

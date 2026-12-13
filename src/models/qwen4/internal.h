@@ -349,6 +349,7 @@ struct State {
     struct PrunedUnembedState {
         cuda::DeviceBuffer index_buf;
         cuda::DeviceBuffer ws_buf;
+        cuda::DeviceBuffer weights_bf16;
         kernels::head::pruned::Index index{};
         kernels::head::pruned::Workspace ws{};
         weights::Dense weights{};
@@ -361,6 +362,7 @@ struct State {
             weights = {};
             index_buf = {};
             ws_buf = {};
+            weights_bf16 = {};
         }
     } pruned_unembed;
 
