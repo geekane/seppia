@@ -1137,7 +1137,8 @@ void Qwen4Runtime::init_pruned_unembed() {
         state_->pruned_unembed.weights_bf16 = cuda::DeviceBuffer(bf16_bytes);
         weights::Dense src = w;
         src.rows = rows;
-        kernels::dense::dequant_rows(src, state_->pruned_unembed.weights_bf16.data(), stream_);
+        kernels::dense::dequant_rows(src, state_->pruned_unembed.weights_bf16.data(),
+                                     stream_.get());
         state_->pruned_unembed.weights =
             weights::Dense{state_->pruned_unembed.weights_bf16.data(), nullptr, nullptr, nullptr,
                            rows, w.cols, 0, weights::DenseFormat::bf16};
