@@ -210,7 +210,7 @@ jobs:
           set -euo pipefail
           cd release-assets
           cp seppia-linux-x86_64-cu128.tar.gz seppia-linux-x86_64.tar.gz
-          cp seppia-windows-x86_64-cu128.zip seppia-windows-x86_64.zip
+          if [ -f seppia-windows-x86_64-cu128.zip ]; then cp seppia-windows-x86_64-cu128.zip seppia-windows-x86_64.zip; fi
           LC_ALL=C sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
