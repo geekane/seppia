@@ -1865,6 +1865,140 @@ void ple_uva_gather_dequant_iq4_nl(const void* table_dev, const PleDeviceParams&
     }
 }
 
+// Q8_0 GGUF block layout: 34 bytes per 32 values (fp16 scale d + 32 x int8).
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_q8_0_hd128_kernel(const uint8_t* __restrict__ table_dev,
+                                           PleDeviceParams params,
+                                           const int32_t* __restrict__ tokens_dev,
+                                           const int32_t* __restrict__ prev_tokens_dev,
+                                           const int8_t* __restrict__ tree_parent_dev, int tokens,
+                                           __nv_bfloat16* __restrict__ out_bf16) {
+    __shared__ uint32_t smem_rows[k_ple_uva_warps][34];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = tokens * params.n_heads;
+    if (row_linear >= total_out_rows) return;
+
+    const int tok_idx = row_linear / params.n_heads;
+    const int head = row_linear - tok_idx * params.n_heads;
+
+    seppia::kernels::pdl_wait();
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_row_id(params, tokens_dev, prev_tokens_dev, tree_parent_dev, tok_idx, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
+    if (row_id >= params.total_rows) {
+        seppia::kernels::pdl_trigger();
+        return;
+    }
+
+    const auto* src_u32 = reinterpret_cast<const uint32_t*>(table_dev + row_id * std::size_t{136});
+    if (lane < 32) {
+        smem_rows[warp][lane] = src_u32[lane];
+    }
+    if (lane < 2) {
+        smem_rows[warp][32 + lane] = src_u32[32 + lane];
+    }
+    __syncwarp();
+
+    const auto* raw = reinterpret_cast<const uint8_t*>(smem_rows[warp]);
+    __nv_bfloat16* dst = out_bf16 + static_cast<std::size_t>(row_linear) * std::size_t{128};
+#pragma unroll
+    for (int blk = 0; blk < 4; ++blk) {
+        const uint8_t* bp = raw + blk * 34;
+        const uint16_t d_bits =
+            static_cast<uint16_t>(static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8));
+        const float d = kernels::quant_f16_to_f32(d_bits);
+        dst[blk * 32 + lane] =
+            __float2bfloat16_rn(static_cast<float>(static_cast<int8_t>(bp[2 + lane])) * d);
+    }
+    seppia::kernels::pdl_trigger();
+}
+
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_q8_0_generic_kernel(const uint8_t* __restrict__ table_dev,
+                                             PleDeviceParams params,
+                                             const int32_t* __restrict__ tokens_dev,
+                                             const int32_t* __restrict__ prev_tokens_dev,
+                                             const int8_t* __restrict__ tree_parent_dev,
+                                             int tokens, __nv_bfloat16* __restrict__ out_bf16) {
+    __shared__ uint8_t smem_blk[k_ple_uva_warps][34];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = tokens * params.n_heads;
+    if (row_linear >= total_out_rows) return;
+
+    const int tok_idx = row_linear / params.n_heads;
+    const int head = row_linear - tok_idx * params.n_heads;
+
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_row_id(params, tokens_dev, prev_tokens_dev, tree_parent_dev, tok_idx, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
+    if (row_id >= params.total_rows) return;
+
+    const int n_blocks = params.head_dim / 32;
+    const std::size_t row_bytes = static_cast<std::size_t>(n_blocks) * std::size_t{34};
+    const uint8_t* src_row = table_dev + row_id * row_bytes;
+    __nv_bfloat16* dst =
+        out_bf16 + static_cast<std::size_t>(row_linear) * static_cast<std::size_t>(params.head_dim);
+
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        if (lane < 32) {
+            smem_blk[warp][lane] = src_row[blk * 34 + lane];
+        }
+        if (lane < 2) {
+            smem_blk[warp][32 + lane] = src_row[blk * 34 + 32 + lane];
+        }
+        __syncwarp();
+        const uint8_t* bp = smem_blk[warp];
+        const uint16_t d_bits =
+            static_cast<uint16_t>(static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8));
+        const float d = kernels::quant_f16_to_f32(d_bits);
+        dst[blk * 32 + lane] =
+            __float2bfloat16_rn(static_cast<float>(static_cast<int8_t>(bp[2 + lane])) * d);
+        __syncwarp();
+    }
+}
+
+void ple_uva_gather_dequant_q8_0(const void* table_dev, const PleDeviceParams& params,
+                                   const int32_t* tokens_dev, const int32_t* prev_tokens_dev,
+                                   const int8_t* tree_parent_dev, int tokens,
+                                   __nv_bfloat16* out_bf16, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(table_dev != nullptr && tokens_dev != nullptr && out_bf16 != nullptr,
+                 "qwen4::ple_uva_gather_dequant_q8_0: null pointer");
+    SEPPIA_CHECK(params.ngram_size >= 2 && params.ngram_size <= k_max_ple_ngram &&
+                     params.n_heads > 0 && params.n_heads <= k_max_ple_heads &&
+                     params.heads_per_ngram > 0 && params.head_dim > 0 &&
+                     (params.head_dim % 32) == 0,
+                 "qwen4::ple_uva_gather_dequant_q8_0: invalid PleDeviceParams");
+    const int total_out_rows = tokens * params.n_heads;
+    const unsigned grid =
+        static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps));
+    const auto* table_u8 = static_cast<const uint8_t*>(table_dev);
+    const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
+    if (params.head_dim == 128 && (reinterpret_cast<std::uintptr_t>(table_u8) & 3u) == 0u) {
+        CUDA_CHECK(seppia::kernels::pdl_launch(
+            ple_uva_gather_dequant_q8_0_hd128_kernel, dim3(grid), dim3(k_ple_uva_threads), 0,
+            stream, use_pdl, table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens,
+            out_bf16));
+    } else {
+        ple_uva_gather_dequant_q8_0_generic_kernel<<<grid, k_ple_uva_threads, 0, stream>>>(
+            table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens,
+            out_bf16);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream) {
     if (elems <= 0) return;
