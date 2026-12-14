@@ -1083,7 +1083,8 @@ bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
         return false;
     }
     return w.format == weights::DenseFormat::q6_k || w.format == weights::DenseFormat::int8 ||
-           w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::bf16;
+           w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::bf16 ||
+           w.format == weights::DenseFormat::q8_0;
 }
 
 std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {

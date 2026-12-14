@@ -796,6 +796,122 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx) {
     std::printf("PASS synthetic s8tc_16x32 q6_k cols=2048 (pruned + s8tc_q6k_topk k=1,20,64 M=1,2,7,8,32,128 + M=8/1 row-invariance)\n");
 }
 
+void run_synthetic_q8_0_suite(const GpuContext& ctx) {
+    Rng rng(20261214);
+    constexpr int rows = 4096;
+    constexpr int cols = 2304;
+    constexpr int nblks = cols / 32;
+    std::vector<kernels::BlockQ8_0> w_raw(static_cast<std::size_t>(rows) * nblks);
+    std::vector<int8_t> qs_split(static_cast<std::size_t>(rows) * cols);
+    std::vector<uint16_t> ds_split(static_cast<std::size_t>(rows) * nblks);
+    std::vector<float> w_f32(static_cast<std::size_t>(rows) * cols);
+
+    for (int r = 0; r < rows; ++r) {
+        if (r == 77) {
+            std::copy_n(w_raw.data() + static_cast<std::size_t>(13) * nblks, nblks,
+                        w_raw.data() + static_cast<std::size_t>(77) * nblks);
+            std::copy_n(qs_split.data() + static_cast<std::size_t>(13) * cols, cols,
+                        qs_split.data() + static_cast<std::size_t>(77) * cols);
+            std::copy_n(ds_split.data() + static_cast<std::size_t>(13) * nblks, nblks,
+                        ds_split.data() + static_cast<std::size_t>(77) * nblks);
+            std::copy_n(w_f32.data() + static_cast<std::size_t>(13) * cols, cols,
+                        w_f32.data() + static_cast<std::size_t>(77) * cols);
+            continue;
+        }
+        for (int b = 0; b < nblks; ++b) {
+            auto& blk = w_raw[static_cast<std::size_t>(r) * nblks + b];
+            std::memset(&blk, 0, sizeof(blk));
+            blk.d = f32_to_f16(0.002f + 0.001f * static_cast<float>(b % 5));
+            const float d = kernels::quant_f16_to_f32(blk.d);
+            for (int i = 0; i < 32; ++i) {
+                int qv = std::clamp(static_cast<int>(std::lround(rng.normal() * 8.0)), -127, 127);
+                blk.qs[i] = static_cast<int8_t>(qv);
+                const std::size_t off = static_cast<std::size_t>(r) * cols + b * 32 + i;
+                qs_split[off] = blk.qs[i];
+                w_f32[off] = d * static_cast<float>(qv);
+            }
+            ds_split[static_cast<std::size_t>(r) * nblks + b] = blk.d;
+        }
+    }
+
+    DeviceArray<uint8_t> raw_dev(w_raw.size() * sizeof(kernels::BlockQ8_0));
+    CUDA_CHECK(cudaMemcpy(raw_dev.get(), w_raw.data(), raw_dev.bytes(), cudaMemcpyHostToDevice));
+    DeviceArray<uint8_t> qs_dev(qs_split.size());
+    CUDA_CHECK(cudaMemcpy(qs_dev.get(), qs_split.data(), qs_dev.bytes(), cudaMemcpyHostToDevice));
+    DeviceArray<uint16_t> ds_dev(ds_split.size());
+    CUDA_CHECK(cudaMemcpy(ds_dev.get(), ds_split.data(), ds_dev.bytes(), cudaMemcpyHostToDevice));
+
+    weights::Dense w_raw_desc{};
+    w_raw_desc.data = raw_dev.get();
+    w_raw_desc.rows = rows;
+    w_raw_desc.cols = cols;
+    w_raw_desc.format = weights::DenseFormat::q8_0;
+
+    weights::Dense w_split_desc{};
+    w_split_desc.data = qs_dev.get();
+    w_split_desc.scales = ds_dev.get();
+    w_split_desc.rows = rows;
+    w_split_desc.cols = cols;
+    w_split_desc.format = weights::DenseFormat::q8_0;
+
+    const auto idx_bytes = head::pruned::index_bytes(rows, cols);
+    DeviceArray<uint8_t> idx_buf(idx_bytes.total_bytes);
+    const head::pruned::Index idx =
+        head::pruned::bind_index(idx_buf.get(), idx_buf.bytes(), rows, cols);
+    const std::size_t ws_bytes = head::pruned::workspace_bytes(8, rows);
+    DeviceArray<uint8_t> ws_buf(ws_bytes);
+    const head::pruned::Workspace ws{ws_buf.get(), ws_buf.bytes()};
+
+    DeviceArray<int32_t> got_out(8);
+    DeviceArray<int32_t> got_topk_ids(static_cast<std::size_t>(8) * head::pruned::k_max_top_k);
+    DeviceArray<float> got_topk_vals(static_cast<std::size_t>(8) * head::pruned::k_max_top_k);
+    DeviceArray<head::pruned::Stats> stats_dev(1);
+
+    for (const weights::Dense* desc : {&w_raw_desc, &w_split_desc}) {
+        head::pruned::build(*desc, idx, ctx.stream.get());
+        ctx.sync();
+        for (int m : {1, 2, 3, 4, 5, 7, 8}) {
+            std::vector<float> x_host(static_cast<std::size_t>(m) * cols, 0.0f);
+            for (int r = 0; r < m; ++r) {
+                if (r == 0 && m == 2) continue;
+                std::vector<float> v = randn(rng, cols, 0.5);
+                const int target = (r == 0) ? 77 : ((r * 317 + 19) % rows);
+                for (int c = 0; c < cols; ++c) {
+                    x_host[static_cast<std::size_t>(r) * cols + c] =
+                        v[static_cast<std::size_t>(c)] +
+                        10.0f * w_f32[static_cast<std::size_t>(target) * cols + c];
+                }
+            }
+            const std::vector<uint16_t> x_bf16 = to_bf16(x_host);
+            DeviceArray<uint16_t> x_dev(x_bf16);
+
+            std::vector<float> ref_logits;
+            std::vector<int32_t> ref_argmax;
+            compute_ref_logits_and_argmax(ctx, m, rows, cols, w_f32, x_bf16, x_dev, *desc,
+                                          ref_logits, ref_argmax);
+
+            head::pruned::argmax(x_dev.get(), m, *desc, idx, got_out.get(), ws, ctx.stream.get(),
+                                 stats_dev.get(), 0.0f);
+            ctx.sync();
+            const auto g_vec = got_out.download();
+            for (int i = 0; i < m; ++i) {
+                SEPPIA_TEST_EQ(g_vec[static_cast<std::size_t>(i)],
+                               ref_argmax[static_cast<std::size_t>(i)]);
+            }
+
+            for (int top_k : {1, 8, 16, 32, 64}) {
+                head::pruned::topk(x_dev.get(), m, top_k, *desc, idx, got_topk_ids.get(),
+                                   got_topk_vals.get(), ws, ctx.stream.get(), stats_dev.get(),
+                                   false);
+                ctx.sync();
+                verify_topk_rows(m, rows, top_k, ref_logits, got_topk_ids.download(),
+                                 got_topk_vals.download(), 1e-4f);
+            }
+        }
+    }
+    std::printf("PASS synthetic q8_0 cols=2304 raw+split exactness (pruned k=1..64, M=1,2,3,4,5,7,8)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -804,6 +920,7 @@ int main() {
         GpuContext ctx;
         run_synthetic_suite(ctx);
         run_synthetic_q6k_2048_suite(ctx);
+        run_synthetic_q8_0_suite(ctx);
         run_real_inkling_suite(ctx);
     });
 }

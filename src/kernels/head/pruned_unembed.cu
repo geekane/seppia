@@ -239,6 +239,7 @@ enum class PrunedFmt : uint8_t {
     bf16 = 2,
     q6_k = 3,
     q6_k_s8tc = 4,
+    q8_0 = 5,
 };
 
 struct alignas(16) S8tcTileQ6KView {
@@ -288,6 +289,40 @@ __device__ __forceinline__ void decode_s8tc_q6k_8(const uint8_t* __restrict__ w_
     out[7] = hi4.w;
 }
 
+// q8_0 has two on-device layouts (mirrors WeightTile<q8_0> in dense/weight_tile.cuh):
+// split (w_scales != nullptr): qs contiguous row-major int8 + separate fp16 block scales;
+// raw (w_scales == nullptr): inline BlockQ8_0 {u16 d; i8 qs[32]} per 32-element block.
+template <int H>
+__device__ __forceinline__ void decode_q8_0_8(const uint8_t* __restrict__ w_data,
+                                              const float* __restrict__ w_scales, int row, int q,
+                                              float (&out)[8]) {
+    const std::size_t bidx =
+        static_cast<std::size_t>(row) * (H / 32) + static_cast<std::size_t>(q >> 2);
+    const int sub8 = (q & 3) * 8;
+    float d;
+    if (w_scales != nullptr) {
+        d = quant_f16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(w_scales) + bidx));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(w_data) + bidx * 32 + sub8;
+        const uint2 v = __ldg(reinterpret_cast<const uint2*>(qs));
+        const uint32_t w0 = v.x, w1 = v.y;
+        out[0] = d * static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(w0)));
+        out[1] = d * static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(w0 >> 8)));
+        out[2] = d * static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(w0 >> 16)));
+        out[3] = d * static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(w0 >> 24)));
+        out[4] = d * static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(w1)));
+        out[5] = d * static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(w1 >> 8)));
+        out[6] = d * static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(w1 >> 16)));
+        out[7] = d * static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(w1 >> 24)));
+    } else {
+        const uint8_t* blk = w_data + bidx * sizeof(BlockQ8_0);
+        d = quant_f16_to_f32(load_u16_unaligned(blk));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            out[i] = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + 2 + sub8 + i)));
+        }
+    }
+}
+
 __device__ __forceinline__ float fma_bf16x4(float4 w, uint2 x, float acc) {
     acc = fmaf(w.x, bf16_lo_to_f32(x.x), acc);
     acc = fmaf(w.y, bf16_hi_to_f32(x.x), acc);
@@ -296,7 +331,8 @@ __device__ __forceinline__ float fma_bf16x4(float4 w, uint2 x, float acc) {
 }
 
 template <int H, PrunedFmt Fmt, int k_stride>
-__device__ __forceinline__ void exact_dot_partial_multi(const uint8_t* __restrict__ w_data, int row,
+__device__ __forceinline__ void exact_dot_partial_multi(const uint8_t* __restrict__ w_data,
+                                                        const float* __restrict__ w_scales, int row,
                                                         const __nv_bfloat16* __restrict__ x_bf16,
                                                         uint32_t mask, int gl,
                                                         float (&acc)[k_max_rows]) {
@@ -352,13 +388,28 @@ __device__ __forceinline__ void exact_dot_partial_multi(const uint8_t* __restric
                 }
             }
         }
+    } else if constexpr (Fmt == PrunedFmt::q8_0) {
+#pragma unroll 1
+        for (int q = gl; q < k_h_u4; q += k_stride) {
+            float wf[8];
+            decode_q8_0_8<H>(w_data, w_scales, row, q, wf);
+#pragma unroll
+            for (int m = 0; m < k_max_rows; ++m) {
+                if ((mask & (1u << m)) != 0u) {
+                    float xf[8];
+                    unpack_bf16x8(__ldg(x4_base + static_cast<std::size_t>(m) * k_h_u4 + q), xf);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[m] = fmaf(wf[j], xf[j], acc[m]);
+                }
+            }
+        }
     }
 }
 
 template <PrunedFmt Fmt>
 __device__ __forceinline__ float exact_scale(const float* __restrict__ w_scales, int row) {
     if constexpr (Fmt == PrunedFmt::bf16 || Fmt == PrunedFmt::q6_k ||
-                  Fmt == PrunedFmt::q6_k_s8tc) {
+                  Fmt == PrunedFmt::q6_k_s8tc || Fmt == PrunedFmt::q8_0) {
         return 1.0f;
     } else {
         return __ldg(w_scales + row) * ((Fmt == PrunedFmt::int8) ? k_int8_sm_unit : 1.0f);
@@ -366,7 +417,8 @@ __device__ __forceinline__ float exact_scale(const float* __restrict__ w_scales,
 }
 
 template <int H, PrunedFmt Fmt, int k_stride>
-__device__ __forceinline__ float exact_dot_partial(const uint8_t* __restrict__ w_data, int row,
+__device__ __forceinline__ float exact_dot_partial(const uint8_t* __restrict__ w_data,
+                                                   const float* __restrict__ w_scales, int row,
                                                    const __nv_bfloat16* __restrict__ x_m, int gl) {
     const auto* x4 = reinterpret_cast<const uint4*>(x_m);
     float acc = 0.0f;
@@ -400,6 +452,23 @@ __device__ __forceinline__ float exact_dot_partial(const uint8_t* __restrict__ w
         for (int q = gl; q < k_total_q; q += k_stride) {
             float wf[8];
             decode_q6k_8(wr, q, wf);
+            const uint4 xv = __ldg(x4 + q);
+            acc = fmaf(wf[0], bf16_lo_to_f32(xv.x), acc);
+            acc = fmaf(wf[1], bf16_hi_to_f32(xv.x), acc);
+            acc = fmaf(wf[2], bf16_lo_to_f32(xv.y), acc);
+            acc = fmaf(wf[3], bf16_hi_to_f32(xv.y), acc);
+            acc = fmaf(wf[4], bf16_lo_to_f32(xv.z), acc);
+            acc = fmaf(wf[5], bf16_hi_to_f32(xv.z), acc);
+            acc = fmaf(wf[6], bf16_lo_to_f32(xv.w), acc);
+            acc = fmaf(wf[7], bf16_hi_to_f32(xv.w), acc);
+        }
+        return acc;
+    } else if constexpr (Fmt == PrunedFmt::q8_0) {
+        constexpr int k_total_q = H / 8;
+#pragma unroll 1
+        for (int q = gl; q < k_total_q; q += k_stride) {
+            float wf[8];
+            decode_q8_0_8<H>(w_data, w_scales, row, q, wf);
             const uint4 xv = __ldg(x4 + q);
             acc = fmaf(wf[0], bf16_lo_to_f32(xv.x), acc);
             acc = fmaf(wf[1], bf16_hi_to_f32(xv.x), acc);
@@ -482,6 +551,15 @@ accum_mean_kernel(const uint8_t* __restrict__ w_data, const float* __restrict__ 
                 } else {
                     decode_q6k_8(wr, q, wf);
                 }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) blk_sum[q * 8 + j] += wf[j];
+            }
+        }
+    } else if constexpr (Fmt == PrunedFmt::q8_0) {
+        for (int r = r_start; r < r_end; ++r) {
+            for (int q = threadIdx.x; q < H / 8; q += 256) {
+                float wf[8];
+                decode_q8_0_8<H>(w_data, w_scales, r, q, wf);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) blk_sum[q * 8 + j] += wf[j];
             }
@@ -592,10 +670,17 @@ build_index_kernel(const uint8_t* __restrict__ w_data, const float* __restrict__
     const int r_base = tile_idx * 16;
     float* rw = row_w[warp];
 
-    constexpr std::size_t k_row_bytes =
-        (Fmt == PrunedFmt::q6_k || Fmt == PrunedFmt::q6_k_s8tc)
-            ? (static_cast<std::size_t>(H / 256) * sizeof(BlockQ6_K))
-            : (static_cast<std::size_t>(H) * ((Fmt == PrunedFmt::bf16) ? 2 : 1));
+    std::size_t k_row_bytes;
+    if constexpr (Fmt == PrunedFmt::q6_k || Fmt == PrunedFmt::q6_k_s8tc) {
+        k_row_bytes = static_cast<std::size_t>(H / 256) * sizeof(BlockQ6_K);
+    } else if constexpr (Fmt == PrunedFmt::bf16) {
+        k_row_bytes = static_cast<std::size_t>(H) * 2;
+    } else if constexpr (Fmt == PrunedFmt::q8_0) {
+        k_row_bytes = (w_scales != nullptr) ? static_cast<std::size_t>(H)
+                                            : static_cast<std::size_t>(H / 32) * sizeof(BlockQ8_0);
+    } else {
+        k_row_bytes = static_cast<std::size_t>(H);
+    }
 
     for (int sub = 0; sub < 4; ++sub) {
         const int local_r = sub * 4 + warp;
@@ -630,6 +715,17 @@ build_index_kernel(const uint8_t* __restrict__ w_data, const float* __restrict__
                     } else {
                         decode_q6k_8(wr, q, wf);
                     }
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float v = wf[j] - mu_smem[q * 8 + j];
+                        rw[q * 8 + j] = v;
+                        sum_sq = fmaf(v, v, sum_sq);
+                    }
+                }
+            } else if constexpr (Fmt == PrunedFmt::q8_0) {
+                for (int q = lane; q < H / 8; q += 32) {
+                    float wf[8];
+                    decode_q8_0_8<H>(w_data, w_scales, r, q, wf);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const float v = wf[j] - mu_smem[q * 8 + j];
@@ -1574,7 +1670,7 @@ seed_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, const uint8_t* __res
     const int r = sel_rows[warp];
     const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * H;
     if (r >= 0 && r < rows) {
-        const float part = exact_dot_partial<H, Fmt, 32>(w_data, r, x_m, lane);
+        const float part = exact_dot_partial<H, Fmt, 32>(w_data, w_scales, r, x_m, lane);
         const float raw_v = warp_reduce_sum(part) * exact_scale<Fmt>(w_scales, r);
         if (lane == 0) seed_raw[warp] = raw_v;
     } else if (lane == 0) {
@@ -2022,7 +2118,7 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count,
         if constexpr (Fmt == PrunedFmt::q6_k || Fmt == PrunedFmt::q6_k_s8tc) {
             if ((mask & (mask - 1u)) != 0u) {
                 float parts[k_max_rows];
-                exact_dot_partial_multi<H, Fmt, 16>(w_data, r, x_bf16, mask, gl, parts);
+                exact_dot_partial_multi<H, Fmt, 16>(w_data, w_scales, r, x_bf16, mask, gl, parts);
 #pragma unroll
                 for (int m = 0; m < k_max_rows; ++m) {
                     if ((mask & (1u << m)) != 0u) {
@@ -2042,7 +2138,7 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count,
             const int m = __ffs(static_cast<int>(mask)) - 1;
             mask &= (mask - 1u);
             const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * H;
-            const float part = exact_dot_partial<H, Fmt, 16>(w_data, r, x_m, gl);
+            const float part = exact_dot_partial<H, Fmt, 16>(w_data, w_scales, r, x_m, gl);
             const float raw_v = group_reduce_sum<16>(part) * sc;
             if (gl == 0) {
                 atomicMax(&cta_best[m],
@@ -2177,7 +2273,7 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16,
     const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * H;
     for (int s = warp; s < n_sel; s += 16) {
         const int r = sel_rows[s];
-        const float part = exact_dot_partial<H, Fmt, 32>(w_data, r, x_m, lane);
+        const float part = exact_dot_partial<H, Fmt, 32>(w_data, w_scales, r, x_m, lane);
         const float raw_v = warp_reduce_sum(part) * exact_scale<Fmt>(w_scales, r);
         if (lane == 0) {
             seed_vals[s] = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
@@ -2303,7 +2399,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
         if constexpr (Fmt == PrunedFmt::q6_k || Fmt == PrunedFmt::q6_k_s8tc) {
             if (has_row && (rmask & (rmask - 1u)) != 0u) {
                 float parts[k_max_rows];
-                exact_dot_partial_multi<H, Fmt, 16>(w_data, r, x_bf16, rmask, gl, parts);
+                exact_dot_partial_multi<H, Fmt, 16>(w_data, w_scales, r, x_bf16, rmask, gl, parts);
 #pragma unroll
                 for (int m = 0; m < k_max_rows; ++m) {
                     if ((rmask & (1u << m)) != 0u) {
@@ -2328,7 +2424,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
                 const int m = __ffs(static_cast<int>(mm)) - 1;
                 mm &= (mm - 1u);
                 const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * H;
-                const float part = exact_dot_partial<H, Fmt, 16>(w_data, r, x_m, gl);
+                const float part = exact_dot_partial<H, Fmt, 16>(w_data, w_scales, r, x_m, gl);
                 const float raw_v = group_reduce_sum<16>(part) * sc;
                 if (gl == 0) {
                     const float val = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
@@ -2691,6 +2787,9 @@ void dispatch_fmt(const weights::Dense& w, Fn&& fn) {
                 fn(HTag{}, std::integral_constant<PrunedFmt, PrunedFmt::q6_k>{});
             }
             return;
+        case weights::DenseFormat::q8_0:
+            fn(HTag{}, std::integral_constant<PrunedFmt, PrunedFmt::q8_0>{});
+            return;
         default:
             SEPPIA_CHECK(false, "head::pruned: unsupported format");
     }
@@ -2711,11 +2810,13 @@ void validate_weights(const weights::Dense& w) {
                  "head::pruned: unsupported weight descriptor");
     if (w.format == weights::DenseFormat::int8 || w.format == weights::DenseFormat::fp8) {
         SEPPIA_CHECK(w.scales != nullptr, "head::pruned: int8/fp8 weights require scales");
+    } else if (w.format == weights::DenseFormat::q8_0) {
+        // split layout: scales = per-block fp16 array; raw layout: scales == nullptr.
     } else {
         SEPPIA_CHECK((w.format == weights::DenseFormat::bf16 ||
                       w.format == weights::DenseFormat::q6_k) &&
                          w.scales == nullptr,
-                     "head::pruned: format must be int8, fp8, bf16, or q6_k");
+                     "head::pruned: format must be int8, fp8, bf16, q6_k, or q8_0");
     }
 }
 
